@@ -34,12 +34,55 @@ def _find_exe(name):
 FFMPEG_EXE = _find_exe('ffmpeg')
 FFPROBE_EXE = _find_exe('ffprobe')
 
+# -----------------------------
+# CUDA / NVENC detection
+# -----------------------------
+
+def ffmpeg_has_nvenc():
+    """Check whether the bundled/system ffmpeg was built with NVENC support."""
+    try:
+        kwargs = {}
+        if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW'):
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+        res = subprocess.run([FFMPEG_EXE, '-hide_banner', '-encoders'],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, check=False, **kwargs)
+        return 'h264_nvenc' in (res.stdout or '')
+    except Exception:
+        return False
+
+
+def list_cuda_devices():
+    """Return [(index, name), ...] for available NVIDIA GPUs, or [] if none/nvidia-smi missing."""
+    exe = shutil.which('nvidia-smi')
+    if not exe:
+        return []
+    try:
+        kwargs = {}
+        if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW'):
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+        res = subprocess.run([exe, '--query-gpu=index,name', '--format=csv,noheader'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, check=False, **kwargs)
+        if res.returncode != 0 or not res.stdout:
+            return []
+        devices = []
+        for line in res.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(',', 1)]
+            if len(parts) == 2 and parts[0].isdigit():
+                devices.append((parts[0], parts[1]))
+        return devices
+    except Exception:
+        return []
+
 PREFS_FILE = resource_path('ultracomp.json')
 DEFAULT_PREFS = {
     'keep_audio': True,
     'output_suffix': '_ultra',
     'show_anims': True,
     'debug_mode': False,
+    'use_cuda': False,
+    'cuda_device': '',
 }
 
 def load_prefs():
@@ -77,9 +120,9 @@ COLORS = {
     'border_strong': "#5A5C77",        # Default border color for Entry fields before they gain focus.
 }
 
-APP_NAME = 'UltraCompressor'
-APP_VERSION = 'v2.0 Special'
-APP_AUTHOR = 'TwinDrillz'
+APP_NAME = 'ultraCompressor'
+APP_VERSION = 'v2.1'
+APP_AUTHOR = 'Sul (TwinDrillz)'
 
 VIDEO_EXTENSIONS = ('.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv', '.m4v', '.mpg', '.mpeg')
 VIDEO_FILETYPES = [("Video files", " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS))]
@@ -183,14 +226,19 @@ def compute_bitrates(target_bytes, duration_s, audio_kbps=64):
     return video_kbps, int(audio_kbps)
 
 def build_ffmpeg_cmd(input_path, output_path, video_kbps, audio_kbps,
-                     scale=None, keep_audio=False):
+                     scale=None, keep_audio=False, use_cuda=False, cuda_device=None):
     cmd = [FFMPEG_EXE, '-y', '-i', input_path]
     if scale:
         cmd += ['-vf', f"scale={scale}"]
 
+    if use_cuda:
+        cmd += ['-c:v', 'h264_nvenc', '-preset', 'medium', '-rc', 'vbr']
+        if cuda_device not in (None, ''):
+            cmd += ['-gpu', str(cuda_device)]
+    else:
+        cmd += ['-c:v', 'libx264', '-preset', 'slow']
+
     cmd += [
-        '-c:v', 'libx264',
-        '-preset', 'slow',
         '-b:v', f'{video_kbps}k',
         '-maxrate', f'{int(video_kbps * 1.2)}k',
         '-bufsize', f'{int(video_kbps * 2)}k'
@@ -206,9 +254,13 @@ def build_ffmpeg_cmd(input_path, output_path, video_kbps, audio_kbps,
 
 
 def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_cb,
-                       stop_event=None, keep_audio=False, eta_cb=None):
+                       stop_event=None, keep_audio=False, eta_cb=None, use_cuda=False, cuda_device=None):
     if not os.path.isfile(FFMPEG_EXE) or not os.path.isfile(FFPROBE_EXE):
         return False, "ffmpeg / ffprobe not found. Please bundle the executables with the app."
+
+    if use_cuda:
+        device_label = f"GPU {cuda_device}" if cuda_device not in (None, '') else "default GPU"
+        log_cb(f"Encoding with NVIDIA NVENC ({device_label}).")
 
     start_time = time.time()
     duration = ffprobe_duration(input_path)
@@ -247,6 +299,11 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
     else:
         video_kbps, a_kbps = compute_bitrates(effective_target, duration, audio_kbps_for_calc)
 
+    # --- Safety factor for NVENC to reduce first-pass overshoot ---
+    if use_cuda:
+        video_kbps = int(video_kbps * 0.95)
+        log_cb(f"NVENC adjustment: video bitrate reduced to {video_kbps} kbps")
+
     log_cb(f"Calculated starting bitrates ‣ Video: {video_kbps} kbps | Audio: {a_kbps} kbps")
 
     scales = [None, '854:-2', '640:-2', '480:-2']
@@ -255,11 +312,14 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
     base = f"ultra_{int(time.time())}"
 
     local_v = video_kbps
+    tolerance_bytes = 90 * 1024   # 90 KB tolerance (92160 bytes)
+
     for si, scale in enumerate(scales):
         for bi in range(3):
             attempt_counter += 1
             temp_out = os.path.join(tmp_dir, f"{base}_{si}_{bi}.mp4")
-            cmd = build_ffmpeg_cmd(input_path, temp_out, local_v, a_kbps, scale=scale, keep_audio=keep_audio)
+            cmd = build_ffmpeg_cmd(input_path, temp_out, local_v, a_kbps, scale=scale, keep_audio=keep_audio,
+                                   use_cuda=use_cuda, cuda_device=cuda_device)
             
             res_str = scale or 'Original resolution'
             log_cb(f"Pass {attempt_counter}: {res_str} at {local_v} kbps...")
@@ -308,7 +368,8 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
             final_size = os.path.getsize(temp_out)
             log_cb(f"Finished Pass {attempt_counter}. Final size: {final_size/1024/1024:.2f} MB")
 
-            if final_size <= target_bytes:
+            # --- Success: accept if within target + tolerance ---
+            if final_size <= target_bytes + tolerance_bytes:
                 try:
                     shutil.move(temp_out, output_path)
                 except Exception as e:
@@ -316,7 +377,7 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
                 progress_cb(100)
                 if eta_cb:
                     eta_cb('')
-                log_cb("Success! Target size achieved.")
+                log_cb("Success! Target size achieved (within tolerance).")
                 return True, output_path
 
             try:
@@ -324,14 +385,18 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
             except:
                 pass
 
-            local_v = max(16, int(local_v * 0.8))
+            # --- Adaptive ratio-based correction (replaces fixed *0.8) ---
+            ratio = target_bytes / final_size
+            correction = ratio * 0.95          # bias toward undershoot for safety
+            new_v = int(local_v * correction)
+            local_v = max(16, new_v)
+            log_cb(f"Adjusting video bitrate to {local_v} kbps (ratio: {ratio:.2f})")
 
     return False, (
         f"Couldn't reach {target_bytes/1024/1024:.2f} MiB after {attempt_counter} attempts "
         f"(down to {local_v}k video at 480p). Try a larger target size"
         + (", or turn off 'Keep original audio (copy)'." if keep_audio else ".")
     )
-
 
 def _format_eta(seconds):
     try:
@@ -415,7 +480,7 @@ class AnimPlayer(tk.Label):
 
 def _extract_last_frame(video_path):
     try:
-        tmp = os.path.join(tempfile.gettempdir(), 'neru_wink_still.png')
+        tmp = os.path.join(tempfile.gettempdir(), 'ultra_wink_still.png')
         cmd = [FFMPEG_EXE, '-y', '-sseof', '-0.1', '-i', video_path,
                '-vframes', '1', '-q:v', '2', tmp]
         kwargs = {}
@@ -436,7 +501,6 @@ class ultraCompressorApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME} — {APP_VERSION}")
-        self.configure(bg=COLORS['bg_main'])  # Set entire root window to purple bg
         
         self.resizable(False, False)
 
@@ -468,7 +532,7 @@ class ultraCompressorApp(tk.Tk):
 
         self.style.configure("TLabelframe", background=COLORS['bg_card'], bordercolor=COLORS['border'],
                               lightcolor=COLORS['border'], darkcolor=COLORS['border'], relief='solid', borderwidth=1)
-        self.style.configure("TLabelframe.Label", background=COLORS['bg_card'], foreground=COLORS['text_muted'],
+        self.style.configure("TLabelframe.Label", background=COLORS['bg_main'], foreground=COLORS['text_muted'],
                               font=('Segoe UI', 9, 'bold'))
 
         self.style.configure("TEntry", fieldbackground=COLORS['bg_textbox'], foreground=COLORS['text'],
@@ -521,6 +585,10 @@ class ultraCompressorApp(tk.Tk):
         self.output_suffix = tk.StringVar(value=prefs['output_suffix'])
         self.show_anims = tk.BooleanVar(value=prefs['show_anims'])
         self.debug_mode = tk.BooleanVar(value=prefs.get('debug_mode', False))
+        self.use_cuda = tk.BooleanVar(value=prefs.get('use_cuda', False))
+        self.cuda_device = tk.StringVar(value=prefs.get('cuda_device', ''))
+        self.cuda_device_label = tk.StringVar(value='')
+        self._cuda_devices = []
         
         self.progress_pct_var = tk.StringVar(value='')
         self.eta_var = tk.StringVar(value='')
@@ -531,6 +599,7 @@ class ultraCompressorApp(tk.Tk):
         self._build_ui()
         self._toggle_anim_visibility()
         self._toggle_log_visibility()
+        self._toggle_cuda()
         self._update_window_size()          # <-- set initial geometry
 
         self.output_suffix.trace_add('write', lambda *a: self._apply_suffix_to_output())
@@ -670,7 +739,7 @@ class ultraCompressorApp(tk.Tk):
 
         ttk.Label(output_card, text="Output filename suffix", style='CardLabel.TLabel').grid(row=0, column=0, sticky='w')
         ttk.Entry(output_card, textvariable=self.output_suffix, width=16).grid(row=0, column=1, sticky='w', padx=(12, 0))
-        ttk.Label(output_card, text="e.g. \"_ultra\" → myvideo_ultra.mp4. Applied when you Browse for a new source video.",
+        ttk.Label(output_card, text="e.g. \"_ultra\" → myvideo_ultra.mp4. Applied when you browse for a new source video.",
                   style='CardMuted.TLabel').grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
 
         interface_card = ttk.LabelFrame(tab, text="  Interface  ", padding=16)
@@ -683,6 +752,22 @@ class ultraCompressorApp(tk.Tk):
         
         ttk.Label(interface_card, text="Changes apply immediately.",
                   style='CardMuted.TLabel').grid(row=2, column=0, sticky='w', pady=(8, 0))
+
+        hw_card = ttk.LabelFrame(tab, text="  Hardware Acceleration  ", padding=16)
+        hw_card.grid(row=2, column=0, sticky='ew', pady=(14, 0))
+        hw_card.columnconfigure(1, weight=1)
+
+        ttk.Checkbutton(hw_card, text="Use NVIDIA CUDA encoding (NVENC)", variable=self.use_cuda,
+                        command=self._toggle_cuda).grid(row=0, column=0, columnspan=2, sticky='w')
+
+        ttk.Label(hw_card, text="CUDA device", style='CardLabel.TLabel').grid(row=1, column=0, sticky='w', pady=(10, 0))
+        self.cuda_device_combo = ttk.Combobox(hw_card, textvariable=self.cuda_device_label,
+                                               state='disabled', width=34)
+        self.cuda_device_combo.grid(row=1, column=1, sticky='w', padx=(12, 0), pady=(10, 0))
+        self.cuda_device_combo.bind('<<ComboboxSelected>>', self._on_cuda_device_selected)
+
+        ttk.Label(hw_card, text="Uses the GPU for compression, much faster but often has to run twice. Also puts some strain on your GPU.",
+                  style='CardMuted.TLabel').grid(row=2, column=0, columnspan=2, sticky='w', pady=(8, 0))
 
     def _toggle_anim_visibility(self):
         if self.show_anims.get():
@@ -698,6 +783,53 @@ class ultraCompressorApp(tk.Tk):
         else:
             self.log_frame.grid_remove()
         self._update_window_size()          # <-- resize when toggled
+
+    def _toggle_cuda(self):
+        if self.use_cuda.get():
+            if not ffmpeg_has_nvenc():
+                messagebox.showerror(
+                    "NVENC not available",
+                    "This build of ffmpeg doesn't include NVIDIA NVENC support.\n"
+                    "CUDA encoding has been turned back off."
+                )
+                self.use_cuda.set(False)
+                self._cuda_devices = []
+                self.cuda_device_combo['values'] = []
+                self.cuda_device_label.set('')
+                self.cuda_device_combo.config(state='disabled')
+                return
+
+            devices = list_cuda_devices()
+            self._cuda_devices = devices
+            if not devices:
+                messagebox.showerror(
+                    "No CUDA devices found",
+                    "No NVIDIA GPU was detected (nvidia-smi not found, or it returned no devices).\n"
+                    "CUDA encoding has been turned back off."
+                )
+                self.use_cuda.set(False)
+                self.cuda_device_combo['values'] = []
+                self.cuda_device_label.set('')
+                self.cuda_device_combo.config(state='disabled')
+                return
+
+            labels = [f"{idx}: {name}" for idx, name in devices]
+            self.cuda_device_combo['values'] = labels
+            saved = self.cuda_device.get()
+            match_label = next((l for l in labels if l.startswith(f"{saved}:")), labels[0])
+            self.cuda_device_label.set(match_label)
+            self.cuda_device.set(match_label.split(':', 1)[0].strip())
+            self.cuda_device_combo.config(state='readonly')
+        else:
+            self._cuda_devices = []
+            self.cuda_device_combo['values'] = []
+            self.cuda_device_label.set('')
+            self.cuda_device_combo.config(state='disabled')
+
+    def _on_cuda_device_selected(self, event=None):
+        label = self.cuda_device_label.get()
+        if ':' in label:
+            self.cuda_device.set(label.split(':', 1)[0].strip())
 
     def _preload_wink_still(self):
         self._wink_still = _extract_last_frame(self._anim_paths['wink'])
@@ -855,7 +987,7 @@ class ultraCompressorApp(tk.Tk):
         self.start_btn.config(state="disabled")
         self.cancel_btn.config(state="normal")
 
-        self._log_inline(f"Began compression: Targeting {target} MB. Keeping audio: {self.keep_audio.get()}")
+        self._log_inline(f"Began compression: Targeting {target} MB. Keeping audio: {self.keep_audio.get()}. CUDA: {self.use_cuda.get()}")
 
         self._stop_event = threading.Event()
         self._worker = threading.Thread(target=self._run_thread, args=(inp, out, target), daemon=True)
@@ -864,7 +996,7 @@ class ultraCompressorApp(tk.Tk):
 
     def _run_thread(self, inp, out, target_mb):
         target_bytes = bytes_from_mb(target_mb)
-        success, info = compress_to_target(inp, out, target_bytes, lambda p: self._enqueue('progress', p), lambda m: self._enqueue('log', m), stop_event=self._stop_event, keep_audio=self.keep_audio.get(), eta_cb=lambda e: self._enqueue('eta', e))
+        success, info = compress_to_target(inp, out, target_bytes, lambda p: self._enqueue('progress', p), lambda m: self._enqueue('log', m), stop_event=self._stop_event, keep_audio=self.keep_audio.get(), eta_cb=lambda e: self._enqueue('eta', e), use_cuda=self.use_cuda.get(), cuda_device=self.cuda_device.get() or None)
 
         if success:
             self._enqueue('done', info)
@@ -882,6 +1014,8 @@ class ultraCompressorApp(tk.Tk):
             'output_suffix': self.output_suffix.get(),
             'show_anims': self.show_anims.get(),
             'debug_mode': self.debug_mode.get(),
+            'use_cuda': self.use_cuda.get(),
+            'cuda_device': self.cuda_device.get(),
         })
         self.destroy()
 

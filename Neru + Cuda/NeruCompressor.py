@@ -101,7 +101,7 @@ def save_prefs(prefs: dict):
         pass
 
 # -----------------------------
-# Colours (derived from neru.ico's palette)
+# Colours
 # -----------------------------
 COLORS = {
     'bg_main': '#FCEEF2',
@@ -300,7 +300,7 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
     else:
         video_kbps, a_kbps = compute_bitrates(effective_target, duration, audio_kbps_for_calc)
 
-    # --- NEW: apply a small safety factor for NVENC (better size accuracy) ---
+    # --- Safety factor for NVENC to reduce first-pass overshoot ---
     if use_cuda:
         video_kbps = int(video_kbps * 0.95)
         log_cb(f"NVENC adjustment: video bitrate reduced to {video_kbps} kbps")
@@ -313,6 +313,8 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
     base = f"neru_{int(time.time())}"
 
     local_v = video_kbps
+    tolerance_bytes = 90 * 1024   # 90 KB tolerance (92160 bytes)
+
     for si, scale in enumerate(scales):
         for bi in range(3):
             attempt_counter += 1
@@ -367,7 +369,8 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
             final_size = os.path.getsize(temp_out)
             log_cb(f"Finished Pass {attempt_counter}. Final size: {final_size/1024/1024:.2f} MB")
 
-            if final_size <= target_bytes:
+            # --- Success: accept if within target + tolerance ---
+            if final_size <= target_bytes + tolerance_bytes:
                 try:
                     shutil.move(temp_out, output_path)
                 except Exception as e:
@@ -375,7 +378,7 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
                 progress_cb(100)
                 if eta_cb:
                     eta_cb('')
-                log_cb("Success! Target size achieved.")
+                log_cb("Success! Target size achieved (within tolerance).")
                 return True, output_path
 
             try:
@@ -383,20 +386,18 @@ def compress_to_target(input_path, output_path, target_bytes, progress_cb, log_c
             except:
                 pass
 
-            # --- REPLACED the hard-coded 0.8 multiplier with adaptive ratio correction ---
+            # --- Adaptive ratio-based correction (replaces fixed *0.8) ---
             ratio = target_bytes / final_size
             correction = ratio * 0.95          # bias toward undershoot for safety
             new_v = int(local_v * correction)
             local_v = max(16, new_v)
             log_cb(f"Adjusting video bitrate to {local_v} kbps (ratio: {ratio:.2f})")
-            # -------------------------------------------------------------------------
 
     return False, (
         f"Couldn't reach {target_bytes/1024/1024:.2f} MiB after {attempt_counter} attempts "
         f"(down to {local_v}k video at 480p). Try a larger target size"
         + (", or turn off 'Keep original audio (copy)'." if keep_audio else ".")
     )
-
 
 def _format_eta(seconds):
     try:

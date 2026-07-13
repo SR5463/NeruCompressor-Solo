@@ -2,5 +2,7 @@
   "keep_audio": true,
   "output_suffix": "_ultra",
   "show_anims": true,
-  "debug_mode": false
+  "debug_mode": false,
+  "use_cuda": false,
+  "cuda_device": "0"
 }
