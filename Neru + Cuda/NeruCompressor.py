@@ -122,7 +122,7 @@ COLORS = {
 }
 
 APP_NAME = 'NeruCompressor'
-APP_VERSION = 'v2.0'
+APP_VERSION = 'v2.1'
 APP_AUTHOR = 'Sul (TwinDrillz)'
 
 VIDEO_EXTENSIONS = ('.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv', '.m4v', '.mpg', '.mpeg')
