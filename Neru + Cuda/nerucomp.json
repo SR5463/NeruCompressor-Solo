@@ -1,0 +1,8 @@
+{
+  "keep_audio": true,
+  "output_suffix": "_neru",
+  "show_anims": true,
+  "debug_mode": false,
+  "use_cuda": true,
+  "cuda_device": "0"
+}
